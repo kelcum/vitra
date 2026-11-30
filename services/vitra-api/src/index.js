@@ -715,9 +715,11 @@ async function markBreakagePosted(env, req, build, b) {
 const cookieOf = (req, name) => (req.headers.get('cookie') || '').split(/;\s*/).find(c => c.startsWith(name + '='))?.slice(name.length + 1) || '';
 const adminCookie = (name, value, path, maxAge) => `${name}=${value}; Path=${path}; Max-Age=${maxAge}; HttpOnly; Secure; SameSite=Lax`;
 
+const isBadgeAdmin = (env, id) => !!id && [env.BADGE_OWNER, ...(env.BADGE_ADMINS || '').split(',')].map(s => (s || '').trim()).includes(id);
+
 async function ownerSession(env, req) {
   const claims = await verifySigned(env, cookieOf(req, 'db_admin'));
-  return claims?.k === 'admin' && env.BADGE_OWNER && claims.d === env.BADGE_OWNER ? claims : null;
+  return claims?.k === 'admin' && isBadgeAdmin(env, claims.d) ? claims : null;
 }
 
 async function adminAllowed(env, req, feed = true) {
@@ -784,7 +786,7 @@ async function adminSession(env, req, b) {
   const res = await fetch('https://discord.com/api/v10/users/@me', { headers: { authorization: `Bearer ${token}` } });
   if (!res.ok) throw new HttpError(401, "Discord didn't accept that login. Try again.");
   const u = await res.json();
-  if (!env.BADGE_OWNER || u.id !== env.BADGE_OWNER) throw new HttpError(403, 'This page is only for the owner of Deadbolt.');
+  if (!isBadgeAdmin(env, u.id)) throw new HttpError(403, 'This page is only for the Deadbolt admins.');
   const session = await sign(env, {
     k: 'admin',
     d: u.id,
