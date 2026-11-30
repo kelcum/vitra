@@ -110,3 +110,10 @@ CREATE TABLE IF NOT EXISTS badge_share_optout (
   user_id TEXT PRIMARY KEY,
   updated INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS role_badges (
+  key        TEXT PRIMARY KEY,
+  data       TEXT NOT NULL,
+  updated    INTEGER NOT NULL,
+  updated_by TEXT NOT NULL
+);

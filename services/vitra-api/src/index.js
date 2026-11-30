@@ -43,6 +43,9 @@ const SHARE_TTL_MS = 7 * 86400000;
 const SHARE_MAX_PENDING = 3;
 const DIRECT_SHARES_PER_DAY = 10;
 const SHARE_ID_RE = /^[0-9a-f]{16}$/;
+const ROLE_BADGES = ['owner', 'contributor', 'plugin_creator'];
+const MAX_ROLE_IMAGE_BYTES = 512_000;
+const ROLES_KEY = 'https://api.xan.gripe/v1/badges/roles';
 
 const NOW_PLAYING_FRESH_MS = 90 * 1000;
 const NOW_PLAYING_PREVIEW_MS = 10 * 60 * 1000;
@@ -96,6 +99,8 @@ async function route(req, env, ctx, url) {
   if (p === '/v1/admin/badges' && m === 'GET') return listPublishedBadges(env, req);
   if (p === '/v1/admin/badges' && m === 'POST') return publishBadge(env, ctx, req, await body(req, MAX_BADGE_BODY_BYTES * 2));
   if (p === '/v1/badges/published' && m === 'GET') return publishedBadges(env, ctx);
+  if (p === '/v1/badges/roles' && m === 'GET') return publicRoleBadges(env, ctx);
+  if (p === '/v1/admin/roles' && m === 'GET') return adminRoleBadges(env, req);
   if (p === '/v1/badge-shares/session' && m === 'POST') return shareSession(env, await body(req, 8192));
   if (p === '/v1/badge-shares' && m === 'GET') return myShares(env, req);
   if (p === '/v1/badge-shares' && m === 'POST') return requestShare(env, req, await body(req, 8192));
@@ -109,6 +114,10 @@ async function route(req, env, ctx, url) {
   }
   if ((r = p.match(/^\/v1\/admin\/badge-requests\/([0-9a-f]{16})\/(image|preview)$/)) && m === 'GET') return badgeRequestImage(env, req, r[1], r[2]);
   if ((r = p.match(/^\/v1\/admin\/badges\/([0-9a-f]{16})$/)) && m === 'DELETE') return unpublishBadge(env, ctx, req, r[1]);
+  if ((r = p.match(/^\/v1\/admin\/roles\/([a-z_]{1,32})$/)) && ROLE_BADGES.includes(r[1])) {
+    if (m === 'PUT') return putRoleBadge(env, ctx, req, r[1], await body(req, MAX_ROLE_IMAGE_BYTES * 1.4 + 8192));
+    if (m === 'DELETE') return resetRoleBadge(env, ctx, req, r[1]);
+  }
   if ((r = p.match(/^\/v1\/badge-shares\/([0-9a-f]{16})$/)) && m === 'DELETE') return revokeOwnShare(env, ctx, req, r[1]);
   if ((r = p.match(/^\/v1\/admin\/badge-shares\/([0-9a-f]{16})$/))) {
     if (m === 'POST') return decideShare(env, ctx, req, r[1], await body(req, 8192));
@@ -1032,6 +1041,63 @@ async function unpublishBadge(env, ctx, req, id) {
   });
   ctx.waitUntil(caches.default.delete(PUBLISHED_KEY));
   return json({ commit: result.commit, removed: gone.map(e => e.id) });
+}
+
+async function readRoleBadges(env) {
+  const { results } = await env.DB.prepare('SELECT key, data, updated, updated_by FROM role_badges').all();
+  const roles = {};
+  for (const r of results) if (ROLE_BADGES.includes(r.key)) roles[r.key] = { ...JSON.parse(r.data), updated: r.updated, updatedBy: r.updated_by };
+  return roles;
+}
+
+async function publicRoleBadges(env, ctx) {
+  const hit = await caches.default.match(ROLES_KEY);
+  if (hit) return hit;
+  const roles = await readRoleBadges(env);
+  for (const r of Object.values(roles)) delete r.updatedBy;
+  const res = json({ roles }, 200, { 'cache-control': 'public, max-age=60' });
+  ctx.waitUntil(caches.default.put(ROLES_KEY, res.clone()));
+  return res;
+}
+
+async function adminRoleBadges(env, req) {
+  await adminAllowed(env, req, false);
+  return json({ roles: await readRoleBadges(env) }, 200, { 'cache-control': 'no-store' });
+}
+
+async function putRoleBadge(env, ctx, req, key, b) {
+  await adminAllowed(env, req, false);
+  const name = cleanText(b.name, 40, 'The badge name');
+  if (!name) throw new HttpError(400, 'Give the badge a name.');
+  const colors = (Array.isArray(b.colors) ? b.colors : []).map(c => String(c).trim().toLowerCase());
+  if (colors.length !== 2 || !colors.every(c => HEX_COLOR_RE.test(c))) throw new HttpError(400, 'Pick two colors for the name.');
+  let image = null;
+  if (b.image) {
+    const bytes = decodeUpload(b.image, MAX_ROLE_IMAGE_BYTES, 'That image is too big. Keep it under 500 KB.');
+    const type = sniffImage(bytes);
+    if (!type) throw new HttpError(400, 'The image has to be a PNG, JPG, GIF or WebP.');
+    image = `data:${type};base64,${String(b.image).replace(/^data:[^,]*,/, '')}`;
+  }
+  const data = {
+    name,
+    subtitle: cleanText(b.subtitle, 80, 'The second line'),
+    detail: cleanText(b.detail, 160, 'The description'),
+    colors,
+    shimmer: b.shimmer !== false,
+    image,
+  };
+  const s = await ownerSession(env, req);
+  await env.DB.prepare('INSERT INTO role_badges (key, data, updated, updated_by) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(key) DO UPDATE SET data = ?2, updated = ?3, updated_by = ?4')
+    .bind(key, JSON.stringify(data), Date.now(), s.d).run();
+  ctx.waitUntil(caches.default.delete(ROLES_KEY));
+  return json({ roles: await readRoleBadges(env) }, 200, { 'cache-control': 'no-store' });
+}
+
+async function resetRoleBadge(env, ctx, req, key) {
+  await adminAllowed(env, req, false);
+  await env.DB.prepare('DELETE FROM role_badges WHERE key = ?1').bind(key).run();
+  ctx.waitUntil(caches.default.delete(ROLES_KEY));
+  return json({ roles: await readRoleBadges(env) }, 200, { 'cache-control': 'no-store' });
 }
 
 const SHARE_COLUMNS = 'id, requester, owner, badge, badge_name, pair, pair_name, note, status, created, decided, posted';
